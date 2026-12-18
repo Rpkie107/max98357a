@@ -39,6 +39,22 @@ jobs:
           $kmLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
           $wdfLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
 
+          # Locate rc.exe in NuGet WDK/SDK first, falling back to pre-installed Windows Kits on the runner
+          $rcExe = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "rc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if (-not $rcExe) {
+            $rcExe = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "rc.exe" -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -match "x64" } |
+                     Sort-Object FullName -Descending |
+                     Select-Object -First 1
+          }
+          if (-not $rcExe) {
+            Write-Error "Could not locate x64 rc.exe!"
+            exit 1
+          }
+          $sdkBinDir = $rcExe.DirectoryName
+          Write-Host "Using SDK Bin Dir for rc.exe: $sdkBinDir"
+          $env:PATH = "$sdkBinDir;$env:PATH"
+
           $wrapperProps = "$env:TEMP\nuget_wdk.props"
           '<Project>' | Out-File $wrapperProps -Encoding utf8
           foreach ($p in $propsFiles) {
@@ -46,6 +62,7 @@ jobs:
           }
           '  <PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
           '    <WDKContentRoot>' + $wdkRoot + '\</WDKContentRoot>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <ExecutablePath>' + "$sdkBinDir;" + '$(ExecutablePath)</ExecutablePath>' | Out-File $wrapperProps -Append -Encoding utf8
           '    <IncludePath>' + "$kmInc;$crtInc;$wdfInc;$sharedInc;$umInc;" + '$(IncludePath)</IncludePath>' | Out-File $wrapperProps -Append -Encoding utf8
           '    <LibraryPath>' + "$kmLib;$wdfLib;" + '$(LibraryPath)</LibraryPath>' | Out-File $wrapperProps -Append -Encoding utf8
           '  </PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
@@ -64,13 +81,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          Get-ChildItem -Recurse -Filter "*.sys" | Select-Object -First 1 | Copy-Item -Destination "dist"
-          $inf = Get-ChildItem -Recurse -Filter "*.inf" | Where-Object { $_.DirectoryName -notmatch "Package" } | Select-Object -First 1
+          $sysFile = Get-ChildItem -Path "x64\Release" -Recurse -Filter "*.sys" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $sysFile) {
+            $sysFile = Get-ChildItem -Recurse -Filter "*.sys" | Select-Object -First 1
+          }
+          Copy-Item -Path $sysFile.FullName -Destination "dist"
+
+          # Prefer the source .inf/.inx file over any intermediate build output
+          $inf = Get-ChildItem -Recurse -Include "*.inf","*.inx" | Where-Object { $_.FullName -notmatch "\\(x64|Release|Debug|Package)\\" } | Select-Object -First 1
+          if (-not $inf) {
+            $inf = Get-ChildItem -Recurse -Filter "*.inf" | Where-Object { $_.DirectoryName -notmatch "Package" } | Select-Object -First 1
+          }
+
           $content = Get-Content $inf.FullName -Raw
           $content = $content -replace '\$ARCH\$', 'amd64' -replace '\$KMDFVERSION\$', '1.33'
-          $content = $content -replace '(?m)^DriverVer\s*=.*\r?$', 'DriverVer = 12/18/2026,1.0.0.0'
-          $content = $content -replace '(?m)^CatalogFile\s*=.*\r?$', ''
-          Set-Content -Path "dist\$($inf.Name)" -Value $content -Encoding ASCII
+          if ($content -match '(?m)^DriverVer\s*=') {
+            $content = $content -replace '(?m)^DriverVer\s*=.*\r?$', 'DriverVer = 12/18/2026,1.0.0.0'
+          } else {
+            $content = $content -replace '(?i)(\[Version\]\r?\n)', "`$1DriverVer = 12/18/2026,1.0.0.0`r`n"
+          }
+          $content = $content -replace '(?m)^\s*CatalogFile(?:\.NTamd64)?\s*=.*\r?\n?', ''
+
+          $outInfName = [System.IO.Path]::ChangeExtension($inf.Name, ".inf")
+          Set-Content -Path "dist\$outInfName" -Value $content -Encoding ASCII
+
+          Write-Host "=== dist contents ==="
+          Get-ChildItem "dist"
 
       - name: Upload Compiled Driver
         uses: actions/upload-artifact@v4
