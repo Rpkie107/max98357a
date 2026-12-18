@@ -1,0 +1,36 @@
+name: Build Driver
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Find Solution File
+        id: sln
+        shell: pwsh
+        run: |
+          $file = Get-ChildItem -Filter *.sln | Select-Object -First 1
+          echo "name=$($file.Name)" >> $env:GITHUB_OUTPUT
+
+      - name: Build Driver (x64 Release)
+        run: msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:DriverTargetPlatform=Universal
+
+      - name: Upload Compiled Driver
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-driver
+          path: |
+            **/x64/Release/**/*.sys
+            **/x64/Release/**/*.inf
+            **/x64/Release/**/*.cat
