@@ -21,53 +21,59 @@ jobs:
         run: |
           nuget install Microsoft.Windows.WDK.x64 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
 
-      - name: Find Solution File
-        id: sln
+      - name: Build Driver (.sys) & Package (.inf)
         shell: pwsh
         run: |
-          $file = Get-ChildItem -Filter *.sln | Select-Object -First 1
-          echo "name=$($file.Name)" >> $env:GITHUB_OUTPUT
-
-      - name: Build Driver (x64 Release)
-        shell: pwsh
-        run: |
+          $proj = Get-ChildItem -Recurse -Filter "*.vcxproj" | Where-Object { $_.Name -notmatch "Package" } | Select-Object -First 1
+          
           $propsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.props" | Where-Object { $_.DirectoryName -match "build\\native" }
           $targetsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.targets" | Where-Object { $_.DirectoryName -match "build\\native" }
           
           $kmInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1).DirectoryName
           $wdfInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
-          $sharedInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntdef.h" | Select-Object -First 1).DirectoryName
+          $sharedInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "warning.h" | Select-Object -First 1).DirectoryName
           $umInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
           
+          $wdkRoot = (Get-Item $kmInc).Parent.Parent.FullName
           $kmLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
           $wdfLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
 
           $wrapperProps = "$env:TEMP\nuget_wdk.props"
           '<Project>' | Out-File $wrapperProps -Encoding utf8
           foreach ($p in $propsFiles) {
-            "  <Import Project=`"$($p.FullName)`" />" | Out-File $wrapperProps -Append -Encoding utf8
+            '  <Import Project="' + $p.FullName + '" />' | Out-File $wrapperProps -Append -Encoding utf8
           }
-          "  <PropertyGroup>" | Out-File $wrapperProps -Append -Encoding utf8
-          "    <IncludePath>$kmInc;$wdfInc;$sharedInc;$umInc;`$(IncludePath)</IncludePath>" | Out-File $wrapperProps -Append -Encoding utf8
-          "    <LibraryPath>$kmLib;$wdfLib;`$(LibraryPath)</LibraryPath>" | Out-File $wrapperProps -Append -Encoding utf8
-          "  </PropertyGroup>" | Out-File $wrapperProps -Append -Encoding utf8
+          '  <PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <WDKContentRoot>' + $wdkRoot + '\</WDKContentRoot>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <IncludePath>' + "$kmInc;$wdfInc;$sharedInc;$umInc;" + '$(IncludePath)</IncludePath>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <LibraryPath>' + "$kmLib;$wdfLib;" + '$(LibraryPath)</LibraryPath>' | Out-File $wrapperProps -Append -Encoding utf8
+          '  </PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
+          '  <ItemDefinitionGroup><ClCompile><ForcedIncludeFiles>' + $sharedInc + '\warning.h</ForcedIncludeFiles></ClCompile></ItemDefinitionGroup>' | Out-File $wrapperProps -Append -Encoding utf8
           '</Project>' | Out-File $wrapperProps -Append -Encoding utf8
 
           $wrapperTargets = "$env:TEMP\nuget_wdk.targets"
           '<Project>' | Out-File $wrapperTargets -Encoding utf8
           foreach ($t in $targetsFiles) {
-            "  <Import Project=`"$($t.FullName)`" />" | Out-File $wrapperTargets -Append -Encoding utf8
+            '  <Import Project="' + $t.FullName + '" />' | Out-File $wrapperTargets -Append -Encoding utf8
           }
           '  <Target Name="XesUwpCheckVersion" />' | Out-File $wrapperTargets -Append -Encoding utf8
           '</Project>' | Out-File $wrapperTargets -Append -Encoding utf8
 
-          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=10.0.28000.0 /p:ForceImportAfterCppProps="$wrapperProps" /p:ForceImportAfterCppTargets="$wrapperTargets" /p:SignMode=Off
+          msbuild "$($proj.FullName)" /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=10.0.28000.0 /p:ForceImportAfterCppProps="$wrapperProps" /p:ForceImportAfterCppTargets="$wrapperTargets" /p:SignMode=Off
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Get-ChildItem -Recurse -Filter "*.sys" | Select-Object -First 1 | Copy-Item -Destination "dist"
+          $inf = Get-ChildItem -Recurse -Filter "*.inf" | Where-Object { $_.DirectoryName -notmatch "Package" } | Select-Object -First 1
+          $content = Get-Content $inf.FullName -Raw
+          $content = $content -replace '\$ARCH\$', 'amd64' -replace '\$KMDFVERSION\$', '1.33'
+          $content = $content -replace '(?m)^DriverVer\s*=.*\r?$', 'DriverVer = 12/18/2026,1.0.0.0'
+          $content = $content -replace '(?m)^CatalogFile\s*=.*\r?$', ''
+          Set-Content -Path "dist\$($inf.Name)" -Value $content -Encoding ASCII
 
       - name: Upload Compiled Driver
         uses: actions/upload-artifact@v4
         with:
           name: compiled-driver
-          path: |
-            **/x64/Release/**/*.sys
-            **/x64/Release/**/*.inf
+          path: dist/*
 
