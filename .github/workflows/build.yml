@@ -1,4 +1,4 @@
-name: Build Driver
+name: Build Driver (Direct CL/Link)
 
 on:
   workflow_dispatch:
@@ -13,93 +13,124 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
+      - name: Setup MSVC x64 Toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
-      - name: Install WDK & SDK via NuGet
+      - name: Install WDK NuGet Package
         shell: pwsh
         run: |
-          nuget install Microsoft.Windows.WDK.x64 -Version 10.0.28000.3231 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
+          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
 
-      - name: Build Driver (.sys) & Package (.inf)
+      - name: Compile & Link Driver (.sys) + Prepare (.inf)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
+          # 1. Locate WDK include & lib folders from NuGet
+          $wdkRoot = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1).Directory.Parent.Parent.FullName
+          $kmInc     = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdm.h" | Select-Object -First 1).DirectoryName
+          $crtInc    = "$kmInc\crt"
+          $wdfInc    = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
+          $sharedInc = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "warning.h" | Select-Object -First 1).DirectoryName
+          $umInc     = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
+
+          $kmLib  = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
+          $wdfLib = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
+
+          # 2. Extract driver name & extra libraries directly from the .vcxproj
           $proj = Get-ChildItem -Recurse -Filter "*.vcxproj" | Where-Object { $_.Name -notmatch "Package" } | Select-Object -First 1
-          
-          $propsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.props" | Where-Object { $_.DirectoryName -match "build\\native" }
-          $targetsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.targets" | Where-Object { $_.DirectoryName -match "build\\native" }
-          
-          $kmInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1).DirectoryName
-          $crtInc = "$kmInc\crt"
-          $wdfInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
-          $sharedInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "warning.h" | Select-Object -First 1).DirectoryName
-          $umInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
+          [xml]$projXml = Get-Content $proj.FullName
+          $projDir = $proj.DirectoryName
 
-          $kmLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
-          $wdfLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
-          $bufferOverflowLib = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "BufferOverflowFastFailK.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
-          if (-not $kmLib -or -not $wdfLib -or -not $bufferOverflowLib) {
-            Write-Error "Could not locate the required NuGet WDK x64 libraries."
-            exit 1
+          $targetName = ($projXml.Project.PropertyGroup.TargetName | Where-Object { $_ } | Select-Object -First 1)
+          if (-not $targetName) { $targetName = $proj.BaseName }
+
+          # Collect additional dependencies (e.g. wdmsec.lib, spb.lib, etc.) from vcxproj
+          $extraLibs = @()
+          foreach ($itemDef in $projXml.Project.ItemDefinitionGroup) {
+            if ($itemDef.Link.AdditionalDependencies) {
+              $libs = $itemDef.Link.AdditionalDependencies -split ';' | Where-Object { $_ -and $_ -notmatch '\$\(' -and $_ -match '\.lib$' }
+              $extraLibs += $libs
+            }
           }
-          $wdkContentRoot = (Get-Item $kmLib).Parent.Parent.Parent.Parent.FullName
+          $extraLibs = $extraLibs | Select-Object -Unique
 
-          # Locate rc.exe in NuGet WDK/SDK first, falling back to pre-installed Windows Kits on the runner
-          $rcExe = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "rc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
-          if (-not $rcExe) {
-            $rcExe = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "rc.exe" -ErrorAction SilentlyContinue |
-                     Where-Object { $_.FullName -match "x64" } |
-                     Sort-Object FullName -Descending |
-                     Select-Object -First 1
-          }
-          if (-not $rcExe) {
-            Write-Error "Could not locate x64 rc.exe!"
-            exit 1
-          }
-          $sdkBinDir = $rcExe.DirectoryName
-          Write-Host "Using SDK Bin Dir for rc.exe: $sdkBinDir"
-          $env:PATH = "$sdkBinDir;$env:PATH"
+          # 3. Gather source files (.c, .cpp, .rc)
+          $cFiles  = Get-ChildItem -Path $projDir -Recurse -Include "*.c","*.cpp"
+          $rcFiles = Get-ChildItem -Path $projDir -Recurse -Filter "*.rc"
 
-          $wrapperProps = "$env:TEMP\nuget_wdk.props"
-          '<Project>' | Out-File $wrapperProps -Encoding utf8
-          foreach ($p in $propsFiles) {
-            '  <Import Project="' + $p.FullName + '" />' | Out-File $wrapperProps -Append -Encoding utf8
-          }
-          '  <PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <WDKContentRoot>' + $wdkContentRoot + '\</WDKContentRoot>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <WindowsSdkDir>' + $wdkContentRoot + '\</WindowsSdkDir>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <WindowsSdkDir_10>' + $wdkContentRoot + '\</WindowsSdkDir_10>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <ExecutablePath>' + "$sdkBinDir;" + '$(ExecutablePath)</ExecutablePath>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <IncludePath>' + "$kmInc;$crtInc;$wdfInc;$sharedInc;$umInc;" + '$(IncludePath)</IncludePath>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <LibraryPath>' + "$kmLib;$wdfLib;$($bufferOverflowLib.DirectoryName);" + '$(LibraryPath)</LibraryPath>' | Out-File $wrapperProps -Append -Encoding utf8
-          '  </PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
-          '  <ItemDefinitionGroup><ClCompile><ForcedIncludeFiles>' + $sharedInc + '\warning.h</ForcedIncludeFiles></ClCompile></ItemDefinitionGroup>' | Out-File $wrapperProps -Append -Encoding utf8
-          '</Project>' | Out-File $wrapperProps -Append -Encoding utf8
+          New-Item -ItemType Directory -Force -Path "build_obj", "dist" | Out-Null
 
-          $wrapperTargets = "$env:TEMP\nuget_wdk.targets"
-          '<Project>' | Out-File $wrapperTargets -Encoding utf8
-          foreach ($t in $targetsFiles) {
-            '  <Import Project="' + $t.FullName + '" />' | Out-File $wrapperTargets -Append -Encoding utf8
-          }
-          '  <Target Name="XesUwpCheckVersion" />' | Out-File $wrapperTargets -Append -Encoding utf8
-          '</Project>' | Out-File $wrapperTargets -Append -Encoding utf8
+          # 4. Compile C/C++ files with Kernel-Mode flags
+          $incFlags = @(
+            "/I`"$projDir`"",
+            "/I`"$kmInc`"",
+            "/I`"$crtInc`"",
+            "/I`"$wdfInc`"",
+            "/I`"$sharedInc`"",
+            "/I`"$umInc`""
+          )
 
-          msbuild "$($proj.FullName)" /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=10.0.28000.0 /p:ForceImportAfterCppProps="$wrapperProps" /p:ForceImportAfterCppTargets="$wrapperTargets" /p:SignMode=Off
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $clFlags = @(
+            "/c", "/nologo", "/W3", "/O2", "/Oi", "/Oy-",
+            "/D_WIN64", "/D_AMD64_", "/DAMD64",
+            "/D_KERNEL_MODE", "/DPOOL_NX_OPTIN=1",
+            "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A000008",
+            "/DDEPRECATE_DDK_FUNCTIONS=1", "/DMSC_NOOPT",
+            "/FI`"$sharedInc\warning.h`"",
+            "/kernel", "/GS", "/guard:cf", "/Zc:wchar_t-", "/Zc:inline", "/GF", "/Gy",
+            "/Fobuild_obj\"
+          ) + $incFlags
 
-          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          $sysFile = Get-ChildItem -Path "x64\Release" -Recurse -Filter "*.sys" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $sysFile) {
-            $sysFile = Get-ChildItem -Recurse -Filter "*.sys" | Select-Object -First 1
-          }
-          Copy-Item -Path $sysFile.FullName -Destination "dist"
+          Write-Host "Compiling source files: $($cFiles.Name -join ', ')"
+          & cl.exe @clFlags ($cFiles.FullName)
+          if ($LASTEXITCODE -ne 0) { throw "cl.exe failed" }
 
-          # Prefer the source .inf/.inx file over any intermediate build output
-          $inf = Get-ChildItem -Recurse -Include "*.inf","*.inx" | Where-Object { $_.FullName -notmatch "\\(x64|Release|Debug|Package)\\" } | Select-Object -First 1
-          if (-not $inf) {
-            $inf = Get-ChildItem -Recurse -Filter "*.inf" | Where-Object { $_.DirectoryName -notmatch "Package" } | Select-Object -First 1
+          # 5. Compile Resource (.rc) files if present
+          $resObjs = @()
+          foreach ($rc in $rcFiles) {
+            $resOut = "build_obj\$($rc.BaseName).res"
+            Write-Host "Compiling resource: $($rc.Name)"
+            & rc.exe /nologo /D_WIN64 /D_AMD64_ /I"$projDir" /I"$kmInc" /I"$sharedInc" /I"$umInc" /fo"$resOut" "$($rc.FullName)"
+            if ($LASTEXITCODE -ne 0) { throw "rc.exe failed" }
+            $resObjs += $resOut
           }
 
+          # 6. Link into x64 Kernel-Mode .sys driver
+          $objs = (Get-ChildItem -Path "build_obj" -Filter "*.obj").FullName + $resObjs
+          $baseLibs = @(
+            "ntoskrnl.lib",
+            "hal.lib",
+            "wmilib.lib",
+            "wdfdriverentry.lib",
+            "wdfldr.lib",
+            "BufferOverflowFastFailK.lib"
+          ) + $extraLibs | Select-Object -Unique
+
+          $linkFlags = @(
+            "/nologo",
+            "/DRIVER",
+            "/SUBSYSTEM:NATIVE",
+            "/MACHINE:X64",
+            "/ENTRY:FxDriverEntry",
+            "/NODEFAULTLIB",
+            "/INCREMENTAL:NO",
+            "/OPT:REF", "/OPT:ICF",
+            "/GUARD:CF",
+            "/INTEGRITYCHECK",
+            "/LIBPATH:`"$kmLib`"",
+            "/LIBPATH:`"$wdfLib`"",
+            "/OUT:dist\$targetName.sys"
+          ) + $objs + $baseLibs
+
+          Write-Host "Linking dist\$targetName.sys with libs: $($baseLibs -join ', ')"
+          & link.exe @linkFlags
+          if ($LASTEXITCODE -ne 0) { throw "link.exe failed" }
+
+          # 7. Prepare .inf for Test Mode
+          $inf = Get-ChildItem -Recurse -Include "*.inf","*.inx" | Where-Object { $_.FullName -notmatch "\\(x64|Release|Debug|Package|dist|build_obj)\\" } | Select-Object -First 1
           $content = Get-Content $inf.FullName -Raw
           $content = $content -replace '\$ARCH\$', 'amd64' -replace '\$KMDFVERSION\$', '1.33'
           if ($content -match '(?m)^DriverVer\s*=') {
@@ -112,7 +143,7 @@ jobs:
           $outInfName = [System.IO.Path]::ChangeExtension($inf.Name, ".inf")
           Set-Content -Path "dist\$outInfName" -Value $content -Encoding ASCII
 
-          Write-Host "=== dist contents ==="
+          Write-Host "=== Build Succeeded! dist contents ==="
           Get-ChildItem "dist"
 
       - name: Upload Compiled Driver
