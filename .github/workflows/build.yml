@@ -33,12 +33,20 @@ jobs:
         run: |
           $propsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.props" | Where-Object { $_.DirectoryName -match "build\\native" }
           $targetsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.targets" | Where-Object { $_.DirectoryName -match "build\\native" }
-          
+          $kmInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1).DirectoryName
+          $sharedInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntdef.h" | Select-Object -First 1).DirectoryName
+          $umInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
+          $kmLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
+
           $wrapperProps = "$env:TEMP\nuget_wdk.props"
           '<Project>' | Out-File $wrapperProps -Encoding utf8
           foreach ($p in $propsFiles) {
             "  <Import Project=`"$($p.FullName)`" />" | Out-File $wrapperProps -Append -Encoding utf8
           }
+          "  <PropertyGroup>" | Out-File $wrapperProps -Append -Encoding utf8
+          "    <IncludePath>$kmInc;$sharedInc;$umInc;`$(IncludePath)</IncludePath>" | Out-File $wrapperProps -Append -Encoding utf8
+          "    <LibraryPath>$kmLib;`$(LibraryPath)</LibraryPath>" | Out-File $wrapperProps -Append -Encoding utf8
+          "  </PropertyGroup>" | Out-File $wrapperProps -Append -Encoding utf8
           '</Project>' | Out-File $wrapperProps -Append -Encoding utf8
 
           $wrapperTargets = "$env:TEMP\nuget_wdk.targets"
@@ -48,7 +56,7 @@ jobs:
           }
           '</Project>' | Out-File $wrapperTargets -Append -Encoding utf8
 
-          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportBeforeCppProps="$wrapperProps" /p:ForceImportAfterCppTargets="$wrapperTargets" /p:SignMode=Off
+          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportAfterCppProps="$wrapperProps" /p:ForceImportAfterCppTargets="$wrapperTargets" /p:SignMode=Off
 
       - name: Upload Compiled Driver
         uses: actions/upload-artifact@v4
