@@ -1,4 +1,4 @@
-name: Build Driver (Direct CL/Link)
+name: Build Driver
 
 on:
   workflow_dispatch:
@@ -28,27 +28,48 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          # 1. Locate WDK include & lib folders from NuGet
+          # 1. Locate WDK headers & libs from NuGet
           $wdmFile = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1
           if (-not $wdmFile) { throw "wdm.h not found in NuGet WDK!" }
-          $wdkRoot   = $wdmFile.Directory.Parent.Parent.FullName
-          $kmInc     = $wdmFile.DirectoryName
-          $crtInc    = "$kmInc\crt"
-          $wdfInc    = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
-          $sharedInc = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "ntdef.h" | Select-Object -First 1).DirectoryName
-          $umInc     = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "windows.h" -ErrorAction SilentlyContinue | Select-Object -First 1).DirectoryName
+          $wdkRoot = $wdmFile.Directory.Parent.Parent.FullName
+          $kmInc   = $wdmFile.DirectoryName
+          $crtInc  = "$kmInc\crt"
+          $wdfInc  = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
 
           $kmLib  = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
           $wdfLib = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
 
-          # 2. Extract driver name & extra libraries directly from the .vcxproj
-          $repoRoot = (Get-Location).Path
+          # 2. Locate Windows SDK 'shared' & 'um' headers on the runner (provides initguid.h, windows.h, etc.)
+          $sdkIncRoot = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
+                        Sort-Object Name -Descending |
+                        Select-Object -First 1 -ExpandProperty FullName
+          $sharedInc  = "$sdkIncRoot\shared"
+          $umInc      = "$sdkIncRoot\um"
+
+          # 3. Parse exact source files, resource files, target name, and libs from .vcxproj
           $proj = Get-ChildItem -Recurse -Filter "*.vcxproj" | Where-Object { $_.Name -notmatch "Package" } | Select-Object -First 1
           [xml]$projXml = Get-Content $proj.FullName
           $projDir = $proj.DirectoryName
 
           $targetName = ($projXml.Project.PropertyGroup.TargetName | Where-Object { $_ } | Select-Object -First 1)
           if (-not $targetName) { $targetName = $proj.BaseName }
+
+          $cFiles = @()
+          $rcFiles = @()
+          foreach ($ig in $projXml.Project.ItemGroup) {
+            foreach ($cc in $ig.ClCompile) {
+              if ($cc.Include) {
+                $fullPath = Join-Path $projDir $cc.Include
+                if (Test-Path $fullPath) { $cFiles += (Get-Item $fullPath) }
+              }
+            }
+            foreach ($rc in $ig.ResourceCompile) {
+              if ($rc.Include) {
+                $fullPath = Join-Path $projDir $rc.Include
+                if (Test-Path $fullPath) { $rcFiles += (Get-Item $fullPath) }
+              }
+            }
+          }
 
           $extraLibs = @()
           foreach ($itemDef in $projXml.Project.ItemDefinitionGroup) {
@@ -59,18 +80,10 @@ jobs:
           }
           $extraLibs = $extraLibs | Select-Object -Unique
 
-          # 3. Gather source files (.c, .cpp, .rc) and all repo header directories
-          $cFiles  = Get-ChildItem -Path $projDir -Recurse -Include "*.c","*.cpp"
-          $rcFiles = Get-ChildItem -Path $projDir -Recurse -Filter "*.rc"
-          $repoHeaderDirs = Get-ChildItem -Path $repoRoot -Recurse -Filter "*.h" |
-                            Where-Object { $_.FullName -notmatch "\\(\.git|x64|Release|Debug|build_obj|dist)\\" } |
-                            ForEach-Object { $_.DirectoryName } |
-                            Select-Object -Unique
-
           New-Item -ItemType Directory -Force -Path "build_obj", "dist" | Out-Null
 
-          # 4. Build valid include flags (repo headers + WDK headers)
-          $incDirs = @($repoRoot, $projDir) + $repoHeaderDirs + @($kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) |
+          # 4. Compile only the .vcxproj-listed C/C++ files
+          $incDirs = @($projDir, $kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) |
                      Where-Object { $_ -and (Test-Path $_) } |
                      Select-Object -Unique
           $incFlags = $incDirs | ForEach-Object { "/I$_" }
@@ -85,11 +98,11 @@ jobs:
             "/Fobuild_obj\"
           ) + $incFlags
 
-          Write-Host "Compiling source files: $($cFiles.Name -join ', ')"
+          Write-Host "Compiling source files from vcxproj: $($cFiles.Name -join ', ')"
           & cl.exe @clFlags ($cFiles.FullName)
           if ($LASTEXITCODE -ne 0) { throw "cl.exe failed" }
 
-          # 5. Compile Resource (.rc) files if present
+          # 5. Compile Resource (.rc) files
           $resObjs = @()
           foreach ($rc in $rcFiles) {
             $resOut = "build_obj\$($rc.BaseName).res"
