@@ -32,13 +32,23 @@ jobs:
         shell: pwsh
         run: |
           $propsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.props" | Where-Object { $_.DirectoryName -match "build\\native" }
-          $wrapper = "$env:TEMP\nuget_wdk.props"
-          '<Project xmlns="http://microsoft.com">' | Out-File $wrapper -Encoding utf8
+          $targetsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.targets" | Where-Object { $_.DirectoryName -match "build\\native" }
+          
+          $wrapperProps = "$env:TEMP\nuget_wdk.props"
+          '<Project>' | Out-File $wrapperProps -Encoding utf8
           foreach ($p in $propsFiles) {
-            "  <Import Project=`"$($p.FullName)`" />" | Out-File $wrapper -Append -Encoding utf8
+            "  <Import Project=`"$($p.FullName)`" />" | Out-File $wrapperProps -Append -Encoding utf8
           }
-          '</Project>' | Out-File $wrapper -Append -Encoding utf8
-          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportBeforeCppProps="$wrapper" /p:SignMode=Off
+          '</Project>' | Out-File $wrapperProps -Append -Encoding utf8
+
+          $wrapperTargets = "$env:TEMP\nuget_wdk.targets"
+          '<Project>' | Out-File $wrapperTargets -Encoding utf8
+          foreach ($t in $targetsFiles) {
+            "  <Import Project=`"$($t.FullName)`" />" | Out-File $wrapperTargets -Append -Encoding utf8
+          }
+          '</Project>' | Out-File $wrapperTargets -Append -Encoding utf8
+
+          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportBeforeCppProps="$wrapperProps" /p:ForceImportAfterCppTargets="$wrapperTargets" /p:SignMode=Off
 
       - name: Upload Compiled Driver
         uses: actions/upload-artifact@v4
@@ -47,3 +57,4 @@ jobs:
           path: |
             **/x64/Release/**/*.sys
             **/x64/Release/**/*.inf
+
