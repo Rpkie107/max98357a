@@ -42,6 +42,7 @@ jobs:
           $wdfLib = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
 
           # 2. Extract driver name & extra libraries directly from the .vcxproj
+          $repoRoot = (Get-Location).Path
           $proj = Get-ChildItem -Recurse -Filter "*.vcxproj" | Where-Object { $_.Name -notmatch "Package" } | Select-Object -First 1
           [xml]$projXml = Get-Content $proj.FullName
           $projDir = $proj.DirectoryName
@@ -58,18 +59,24 @@ jobs:
           }
           $extraLibs = $extraLibs | Select-Object -Unique
 
-          # 3. Gather source files (.c, .cpp, .rc)
+          # 3. Gather source files (.c, .cpp, .rc) and all repo header directories
           $cFiles  = Get-ChildItem -Path $projDir -Recurse -Include "*.c","*.cpp"
           $rcFiles = Get-ChildItem -Path $projDir -Recurse -Filter "*.rc"
+          $repoHeaderDirs = Get-ChildItem -Path $repoRoot -Recurse -Filter "*.h" |
+                            Where-Object { $_.FullName -notmatch "\\(\.git|x64|Release|Debug|build_obj|dist)\\" } |
+                            ForEach-Object { $_.DirectoryName } |
+                            Select-Object -Unique
 
           New-Item -ItemType Directory -Force -Path "build_obj", "dist" | Out-Null
 
-          # 4. Build valid include flags (skipping any empty paths)
-          $incDirs = @($projDir, $kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          # 4. Build valid include flags (repo headers + WDK headers)
+          $incDirs = @($repoRoot, $projDir) + $repoHeaderDirs + @($kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) |
+                     Where-Object { $_ -and (Test-Path $_) } |
+                     Select-Object -Unique
           $incFlags = $incDirs | ForEach-Object { "/I$_" }
 
           $clFlags = @(
-            "/c", "/nologo", "/W3", "/O2", "/Oi", "/Oy-",
+            "/c", "/nologo", "/X", "/W3", "/O2", "/Oi", "/Oy-",
             "/D_WIN64", "/D_AMD64_", "/DAMD64",
             "/DPOOL_NX_OPTIN=1",
             "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A000008",
