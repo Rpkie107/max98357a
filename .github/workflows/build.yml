@@ -29,12 +29,14 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           # 1. Locate WDK include & lib folders from NuGet
-          $wdkRoot = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1).Directory.Parent.Parent.FullName
-          $kmInc     = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdm.h" | Select-Object -First 1).DirectoryName
+          $wdmFile = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1
+          if (-not $wdmFile) { throw "wdm.h not found in NuGet WDK!" }
+          $wdkRoot   = $wdmFile.Directory.Parent.Parent.FullName
+          $kmInc     = $wdmFile.DirectoryName
           $crtInc    = "$kmInc\crt"
           $wdfInc    = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
-          $sharedInc = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "warning.h" | Select-Object -First 1).DirectoryName
-          $umInc     = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
+          $sharedInc = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "ntdef.h" | Select-Object -First 1).DirectoryName
+          $umInc     = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "windows.h" -ErrorAction SilentlyContinue | Select-Object -First 1).DirectoryName
 
           $kmLib  = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
           $wdfLib = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
@@ -47,7 +49,6 @@ jobs:
           $targetName = ($projXml.Project.PropertyGroup.TargetName | Where-Object { $_ } | Select-Object -First 1)
           if (-not $targetName) { $targetName = $proj.BaseName }
 
-          # Collect additional dependencies (e.g. wdmsec.lib, spb.lib, etc.) from vcxproj
           $extraLibs = @()
           foreach ($itemDef in $projXml.Project.ItemDefinitionGroup) {
             if ($itemDef.Link.AdditionalDependencies) {
@@ -63,23 +64,16 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "build_obj", "dist" | Out-Null
 
-          # 4. Compile C/C++ files with Kernel-Mode flags
-          $incFlags = @(
-            "/I`"$projDir`"",
-            "/I`"$kmInc`"",
-            "/I`"$crtInc`"",
-            "/I`"$wdfInc`"",
-            "/I`"$sharedInc`"",
-            "/I`"$umInc`""
-          )
+          # 4. Build valid include flags (skipping any empty paths)
+          $incDirs = @($projDir, $kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          $incFlags = $incDirs | ForEach-Object { "/I$_" }
 
           $clFlags = @(
             "/c", "/nologo", "/W3", "/O2", "/Oi", "/Oy-",
             "/D_WIN64", "/D_AMD64_", "/DAMD64",
-            "/D_KERNEL_MODE", "/DPOOL_NX_OPTIN=1",
+            "/DPOOL_NX_OPTIN=1",
             "/DWINVER=0x0A00", "/D_WIN32_WINNT=0x0A00", "/DNTDDI_VERSION=0x0A000008",
             "/DDEPRECATE_DDK_FUNCTIONS=1", "/DMSC_NOOPT",
-            "/FI`"$sharedInc\warning.h`"",
             "/kernel", "/GS", "/guard:cf", "/Zc:wchar_t-", "/Zc:inline", "/GF", "/Gy",
             "/Fobuild_obj\"
           ) + $incFlags
@@ -93,7 +87,7 @@ jobs:
           foreach ($rc in $rcFiles) {
             $resOut = "build_obj\$($rc.BaseName).res"
             Write-Host "Compiling resource: $($rc.Name)"
-            & rc.exe /nologo /D_WIN64 /D_AMD64_ /I"$projDir" /I"$kmInc" /I"$sharedInc" /I"$umInc" /fo"$resOut" "$($rc.FullName)"
+            & rc.exe /nologo /D_WIN64 /D_AMD64_ @incFlags /fo"$resOut" "$($rc.FullName)"
             if ($LASTEXITCODE -ne 0) { throw "rc.exe failed" }
             $resObjs += $resOut
           }
@@ -109,6 +103,8 @@ jobs:
             "BufferOverflowFastFailK.lib"
           ) + $extraLibs | Select-Object -Unique
 
+          $libPaths = @($kmLib, $wdfLib) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique | ForEach-Object { "/LIBPATH:$_" }
+
           $linkFlags = @(
             "/nologo",
             "/DRIVER",
@@ -119,9 +115,8 @@ jobs:
             "/INCREMENTAL:NO",
             "/OPT:REF", "/OPT:ICF",
             "/GUARD:CF",
-            "/INTEGRITYCHECK",
-            "/LIBPATH:`"$kmLib`"",
-            "/LIBPATH:`"$wdfLib`"",
+            "/INTEGRITYCHECK"
+          ) + $libPaths + @(
             "/OUT:dist\$targetName.sys"
           ) + $objs + $baseLibs
 
@@ -151,4 +146,3 @@ jobs:
         with:
           name: compiled-driver
           path: dist/*
-
