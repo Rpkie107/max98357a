@@ -13,14 +13,13 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Windows Driver Kit (WDK)
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://microsoft.com" -OutFile "$env:TEMP\wdksetup.exe"
-          Start-Process -FilePath "$env:TEMP\wdksetup.exe" -ArgumentList "/features + /q /norestart" -Wait
-
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
+
+      - name: Install WDK via NuGet
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
 
       - name: Find Solution File
         id: sln
@@ -30,7 +29,10 @@ jobs:
           echo "name=$($file.Name)" >> $env:GITHUB_OUTPUT
 
       - name: Build Driver (x64 Release)
-        run: msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=WindowsKernelModeDriver10.0 /p:DriverTargetPlatform=Universal /p:WindowsTargetPlatformVersion=10.0.26100.0 /p:SignMode=Off
+        shell: pwsh
+        run: |
+          $wdkProps = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "Microsoft.Windows.WDK.x64.props" | Select-Object -First 1
+          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportBeforeCppProps="$($wdkProps.FullName)" /p:SignMode=Off
 
       - name: Upload Compiled Driver
         uses: actions/upload-artifact@v4
