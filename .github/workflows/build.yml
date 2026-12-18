@@ -18,17 +18,18 @@ jobs:
         with:
           arch: x64
 
-      - name: Install WDK NuGet Package
+      - name: Install WDK & SDK NuGet Packages
         shell: pwsh
         run: |
           nuget install Microsoft.Windows.WDK.x64 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
+          nuget install Microsoft.Windows.SDK.CPP -OutputDirectory "$env:TEMP\wdk" -NonInteractive
 
       - name: Compile & Link Driver (.sys) + Prepare (.inf)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          # 1. Locate WDK headers & libs from NuGet
+          # 1. Locate WDK & SDK headers and libs from NuGet
           $wdmFile = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdm.h" | Select-Object -First 1
           if (-not $wdmFile) { throw "wdm.h not found in NuGet WDK!" }
           $wdkRoot = $wdmFile.Directory.Parent.Parent.FullName
@@ -36,17 +37,17 @@ jobs:
           $crtInc  = "$kmInc\crt"
           $wdfInc  = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
 
+          $initguidFile = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "initguid.h" | Select-Object -First 1
+          if (-not $initguidFile) {
+            $initguidFile = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Recurse -Filter "initguid.h" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          $sharedInc = $initguidFile.DirectoryName
+          $umInc     = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
+
           $kmLib  = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
           $wdfLib = (Get-ChildItem -Path $wdkRoot -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
 
-          # 2. Locate Windows SDK 'shared' & 'um' headers on the runner (provides initguid.h, windows.h, etc.)
-          $sdkIncRoot = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory |
-                        Sort-Object Name -Descending |
-                        Select-Object -First 1 -ExpandProperty FullName
-          $sharedInc  = "$sdkIncRoot\shared"
-          $umInc      = "$sdkIncRoot\um"
-
-          # 3. Parse exact source files, resource files, target name, and libs from .vcxproj
+          # 2. Parse exact source files, resource files, target name, and libs from .vcxproj
           $proj = Get-ChildItem -Recurse -Filter "*.vcxproj" | Where-Object { $_.Name -notmatch "Package" } | Select-Object -First 1
           [xml]$projXml = Get-Content $proj.FullName
           $projDir = $proj.DirectoryName
@@ -82,7 +83,7 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "build_obj", "dist" | Out-Null
 
-          # 4. Compile only the .vcxproj-listed C/C++ files
+          # 3. Compile only the .vcxproj-listed C/C++ files
           $incDirs = @($projDir, $kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) |
                      Where-Object { $_ -and (Test-Path $_) } |
                      Select-Object -Unique
@@ -102,7 +103,7 @@ jobs:
           & cl.exe @clFlags ($cFiles.FullName)
           if ($LASTEXITCODE -ne 0) { throw "cl.exe failed" }
 
-          # 5. Compile Resource (.rc) files
+          # 4. Compile Resource (.rc) files
           $resObjs = @()
           foreach ($rc in $rcFiles) {
             $resOut = "build_obj\$($rc.BaseName).res"
@@ -112,7 +113,7 @@ jobs:
             $resObjs += $resOut
           }
 
-          # 6. Link into x64 Kernel-Mode .sys driver
+          # 5. Link into x64 Kernel-Mode .sys driver
           $objs = (Get-ChildItem -Path "build_obj" -Filter "*.obj").FullName + $resObjs
           $baseLibs = @(
             "ntoskrnl.lib",
@@ -144,7 +145,7 @@ jobs:
           & link.exe @linkFlags
           if ($LASTEXITCODE -ne 0) { throw "link.exe failed" }
 
-          # 7. Prepare .inf for Test Mode
+          # 6. Prepare .inf for Test Mode
           $inf = Get-ChildItem -Recurse -Include "*.inf","*.inx" | Where-Object { $_.FullName -notmatch "\\(x64|Release|Debug|Package|dist|build_obj)\\" } | Select-Object -First 1
           $content = Get-Content $inf.FullName -Raw
           $content = $content -replace '\$ARCH\$', 'amd64' -replace '\$KMDFVERSION\$', '1.33'
@@ -166,3 +167,4 @@ jobs:
         with:
           name: compiled-driver
           path: dist/*
+
