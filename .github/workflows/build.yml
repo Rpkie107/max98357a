@@ -19,7 +19,7 @@ jobs:
       - name: Install WDK & SDK via NuGet
         shell: pwsh
         run: |
-          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
+          nuget install Microsoft.Windows.WDK.x64 -Version 10.0.28000.3231 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
 
       - name: Build Driver (.sys) & Package (.inf)
         shell: pwsh
@@ -34,10 +34,15 @@ jobs:
           $wdfInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdf.h" | Select-Object -First 1).DirectoryName
           $sharedInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "warning.h" | Select-Object -First 1).DirectoryName
           $umInc = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "windows.h" | Select-Object -First 1).DirectoryName
-          
-          $wdkRoot = (Get-Item $kmInc).Parent.Parent.FullName
+
           $kmLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "ntoskrnl.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
           $wdfLib = (Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "wdfdriverentry.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1).DirectoryName
+          $bufferOverflowLib = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "BufferOverflowFastFailK.lib" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
+          if (-not $kmLib -or -not $wdfLib -or -not $bufferOverflowLib) {
+            Write-Error "Could not locate the required NuGet WDK x64 libraries."
+            exit 1
+          }
+          $wdkContentRoot = (Get-Item $kmLib).Parent.Parent.Parent.Parent.FullName
 
           # Locate rc.exe in NuGet WDK/SDK first, falling back to pre-installed Windows Kits on the runner
           $rcExe = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "rc.exe" | Where-Object { $_.FullName -match "x64" } | Select-Object -First 1
@@ -61,10 +66,12 @@ jobs:
             '  <Import Project="' + $p.FullName + '" />' | Out-File $wrapperProps -Append -Encoding utf8
           }
           '  <PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <WDKContentRoot>' + $wdkRoot + '\</WDKContentRoot>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <WDKContentRoot>' + $wdkContentRoot + '\</WDKContentRoot>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <WindowsSdkDir>' + $wdkContentRoot + '\</WindowsSdkDir>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <WindowsSdkDir_10>' + $wdkContentRoot + '\</WindowsSdkDir_10>' | Out-File $wrapperProps -Append -Encoding utf8
           '    <ExecutablePath>' + "$sdkBinDir;" + '$(ExecutablePath)</ExecutablePath>' | Out-File $wrapperProps -Append -Encoding utf8
           '    <IncludePath>' + "$kmInc;$crtInc;$wdfInc;$sharedInc;$umInc;" + '$(IncludePath)</IncludePath>' | Out-File $wrapperProps -Append -Encoding utf8
-          '    <LibraryPath>' + "$kmLib;$wdfLib;" + '$(LibraryPath)</LibraryPath>' | Out-File $wrapperProps -Append -Encoding utf8
+          '    <LibraryPath>' + "$kmLib;$wdfLib;$($bufferOverflowLib.DirectoryName);" + '$(LibraryPath)</LibraryPath>' | Out-File $wrapperProps -Append -Encoding utf8
           '  </PropertyGroup>' | Out-File $wrapperProps -Append -Encoding utf8
           '  <ItemDefinitionGroup><ClCompile><ForcedIncludeFiles>' + $sharedInc + '\warning.h</ForcedIncludeFiles></ClCompile></ItemDefinitionGroup>' | Out-File $wrapperProps -Append -Encoding utf8
           '</Project>' | Out-File $wrapperProps -Append -Encoding utf8
