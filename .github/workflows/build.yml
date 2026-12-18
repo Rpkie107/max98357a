@@ -16,8 +16,8 @@ jobs:
       - name: Install Windows SDK & WDK
         shell: pwsh
         run: |
-          winget install -e --id Microsoft.WindowsSDK.10.0.26100 --accept-package-agreements --accept-source-agreements --silent
-          winget install -e --id Microsoft.WindowsWDK.10.0.26100 --accept-package-agreements --accept-source-agreements --silent
+          choco install windows-sdk-11-version-24h2-windbg --no-progress -y
+          choco install windows-driver-kit-11-version-24h2 --no-progress -y
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
