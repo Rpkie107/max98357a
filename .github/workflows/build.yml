@@ -16,7 +16,7 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Install WDK via NuGet
+      - name: Install WDK & SDK via NuGet
         shell: pwsh
         run: |
           nuget install Microsoft.Windows.WDK.x64 -OutputDirectory "$env:TEMP\wdk" -NonInteractive
@@ -31,8 +31,14 @@ jobs:
       - name: Build Driver (x64 Release)
         shell: pwsh
         run: |
-          $wdkProps = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "Microsoft.Windows.WDK.x64.props" | Select-Object -First 1
-          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportBeforeCppProps="$($wdkProps.FullName)" /p:SignMode=Off
+          $propsFiles = Get-ChildItem -Path "$env:TEMP\wdk" -Recurse -Filter "*.props" | Where-Object { $_.DirectoryName -match "build\\native" }
+          $wrapper = "$env:TEMP\nuget_wdk.props"
+          '<Project xmlns="http://microsoft.com">' | Out-File $wrapper -Encoding utf8
+          foreach ($p in $propsFiles) {
+            "  <Import Project=`"$($p.FullName)`" />" | Out-File $wrapper -Append -Encoding utf8
+          }
+          '</Project>' | Out-File $wrapper -Append -Encoding utf8
+          msbuild "${{ steps.sln.outputs.name }}" /p:Configuration=Release /p:Platform=x64 /p:ForceImportBeforeCppProps="$wrapper" /p:SignMode=Off
 
       - name: Upload Compiled Driver
         uses: actions/upload-artifact@v4
