@@ -84,7 +84,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "build_obj", "dist" | Out-Null
 
           # 3. Compile only the .vcxproj-listed C/C++ files
-          $incDirs = @($projDir, $kmInc, $crtInc, $wdfInc, $sharedInc, $umInc) |
+          $incDirs = @($projDir, $kmInc, $crtInc, $wdfInc, $sharedInc, $umInc, "$env:VCToolsInstallDir\include") |
                      Where-Object { $_ -and (Test-Path $_) } |
                      Select-Object -Unique
           $incFlags = $incDirs | ForEach-Object { "/I$_" }
